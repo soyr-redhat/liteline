@@ -88,6 +88,44 @@ To reset the monthly total, delete or edit `~/.cache/liteline/costs.json`.
 
 ---
 
+## Cross-device shared cost tracking (opt-in)
+
+By default liteline is local-only. If you work across multiple machines (laptop,
+dev container, remote box) you can share one **combined monthly total** across all
+of them using a private git repo as the store — no server to host.
+
+**How it works:**
+
+- Each device writes only its *own* file: `<sync-repo>/costs/<device-id>.json`.
+  Because no two devices ever write the same file, there are **no merge conflicts**
+  and nothing to reconcile.
+- The monthly total shown is the **sum across every device file** for the current
+  month, so each machine displays your combined spend.
+- Sync is a **detached, debounced background `git` process** (commit → rebase →
+  push, ~every 2 min). It never runs on the render path, so the status line stays
+  instant even while syncing.
+- If the sync repo is unreachable, liteline keeps working from the last-pulled
+  local copy — sync is best-effort and never blocks or errors the status line.
+
+**Setup:**
+
+1. Create a private repo to hold the data (e.g. `you/liteline-costs`) with a
+   `costs/` directory.
+2. Clone it once on each device to a stable path, e.g.
+   `git clone git@github.com:you/liteline-costs.git ~/.cache/liteline/sync`
+3. Set these env vars for Claude Code (e.g. in `settings.json` → `env`):
+
+   | Variable | Purpose | Example |
+   |---|---|---|
+   | `LITELINE_SYNC_DIR` | Path to the cloned cost-store repo (enables shared mode) | `/root/.cache/liteline/sync` |
+   | `LITELINE_DEVICE_ID` | Unique, stable name for this machine | `laptop`, `devenv` |
+   | `LITELINE_SYNC_INTERVAL_MS` | Optional; min ms between background pushes (default 120000) | `120000` |
+
+Shared mode activates only when `LITELINE_SYNC_DIR` points at a git repo; unset,
+liteline behaves exactly as the local-only version above.
+
+---
+
 ## Requirements
 
 - **Node.js ≥ 18** — no install, no build step
@@ -217,11 +255,11 @@ status line tools:
 
 | Property | Detail |
 |---|---|
-| No network calls | All data comes from stdin, the local transcript, or the local cache |
+| No network calls by default | Local-only unless you opt into shared mode, which spawns `git` to push/pull the private cost-store repo you configured |
 | No keychain access | Does not call `security`, `secret-tool`, or any credential store |
-| No shell exec | No `exec`, `execSync`, or child processes spawned |
+| No shell exec by default | The only child process is the opt-in background `git` sync (shared mode); local-only mode spawns nothing |
 | No npm dependencies | Zero packages to audit or update |
-| Minimal filesystem access | Reads the transcript path provided by Claude Code; reads and writes its own cache at `~/.cache/liteline/` |
+| Minimal filesystem access | Reads the transcript path provided by Claude Code; reads and writes its own cache at `~/.cache/liteline/` (or `LITELINE_SYNC_DIR` in shared mode) |
 | Readable source | Single-file script — read it in a few minutes |
 
 ---
@@ -265,3 +303,5 @@ status line tools:
 Apache License 2.0 — see [LICENSE](LICENSE) for the full text.
 
 Copyright 2026 William Caban
+
+Modifications (cross-device shared cost tracking) 2026 soyr-redhat.

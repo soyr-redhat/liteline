@@ -12,15 +12,22 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modifications 2026 soyr-redhat — cross-device shared cost aggregation:
+//   opt-in via LITELINE_SYNC_DIR (a git clone of a cost-store repo). Each
+//   device writes its own costs/<device-id>.json and the monthly total is
+//   summed across every device file. Sync is a detached, debounced background
+//   `git` process, so the render path never blocks. Unset = original behavior.
 
 // liteline — Claude Code status line
 // Cost, context, tokens, rate limits, compaction. No external dependencies.
 
 // #11 — top-level imports (visible dependencies, no per-call overhead)
-import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
-import { homedir } from 'os';
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs';
+import { homedir, hostname } from 'os';
 import { join }    from 'path';
 import { createInterface } from 'readline';
+import { spawn } from 'child_process';
 
 // ── ANSI ────────────────────────────────────────────────────────────────────
 const RESET   = '\x1b[0m';
@@ -87,10 +94,25 @@ async function readStdin() {
   return chunks.join('');
 }
 
+// ── Cross-device sync config ──────────────────────────────────────────────────
+// Shared mode is opt-in: LITELINE_SYNC_DIR must point at an existing git clone
+// of the cost-store repo. When absent (or not a git repo) we fall back to the
+// original single-file local behavior — a plain drop-in status line.
+const SYNC_DIR      = process.env.LITELINE_SYNC_DIR || null;
+const SHARED        = !!(SYNC_DIR && existsSync(join(SYNC_DIR, '.git')));
+const DEVICE_ID     = (process.env.LITELINE_DEVICE_ID || hostname() || 'device')
+                        .replace(/[^A-Za-z0-9._-]/g, '-');
+const SYNC_INTERVAL = Number(process.env.LITELINE_SYNC_INTERVAL_MS ?? 120_000);
+
 // ── Monthly cost cache ──────────────────────────────────────────────────────
-// #9 — allow override via env var for testing or non-standard setups
-const CACHE_DIR  = process.env.LITELINE_CACHE_DIR ?? join(homedir(), '.cache', 'liteline');
-const CACHE_FILE = join(CACHE_DIR, 'costs.json');
+// #9 — allow override via env var for testing or non-standard setups.
+// In shared mode this device owns a single file: <SYNC_DIR>/costs/<device>.json.
+const CACHE_DIR  = SHARED
+  ? join(SYNC_DIR, 'costs')
+  : (process.env.LITELINE_CACHE_DIR ?? join(homedir(), '.cache', 'liteline'));
+const CACHE_FILE = SHARED
+  ? join(CACHE_DIR, `${DEVICE_ID}.json`)
+  : join(CACHE_DIR, 'costs.json');
 
 // #1 — separated read/write; retry once to tolerate a concurrent rename landing
 // between our open() and read(). Returns a guaranteed-valid structure.
@@ -115,6 +137,56 @@ function writeCache(data) {
     writeFileSync(tmp, JSON.stringify(data));
     renameSync(tmp, CACHE_FILE);
   } catch { /* stale cache is better than a crash */ }
+}
+
+// Sum this-month cost from one device's session map.
+function monthlyFromSessions(sessions, month) {
+  return Object.values(sessions ?? {})
+    .filter(e => e && typeof e.cost === 'number' && isFinite(e.cost)
+                 && typeof e.date === 'string' && e.date.startsWith(month))
+    .reduce((sum, e) => sum + e.cost, 0);
+}
+
+// Shared mode: sum this-month cost across every device's file. Because each
+// device only ever writes its own file, there is nothing to merge and no
+// double counting — the local device's just-written file is included here.
+function monthlyAcrossDevices(month) {
+  let sum = 0;
+  let files;
+  try { files = readdirSync(CACHE_DIR).filter(f => f.endsWith('.json')); }
+  catch { return 0; }
+  for (const f of files) {
+    try {
+      const data = JSON.parse(readFileSync(join(CACHE_DIR, f), 'utf8'));
+      sum += monthlyFromSessions(data.sessions, month);
+    } catch { /* skip a corrupt/partial peer file */ }
+  }
+  return sum;
+}
+
+// POSIX single-quote a string for `sh -c`.
+function shq(s) { return `'${String(s).replace(/'/g, `'\\''`)}'`; }
+
+// Debounced, detached background git sync. Never blocks or crashes the render:
+// commit our file, rebase in peers' files, push. `;` (not `&&`) so an empty
+// commit doesn't abort the pull/push. Debounced cross-process via a marker's
+// mtime — each render is a fresh node process, so an in-memory guard wouldn't work.
+function maybeSync() {
+  try {
+    const marker = join(SYNC_DIR, '.liteline-last-sync');
+    let due = true;
+    try { due = (Date.now() - statSync(marker).mtimeMs) > SYNC_INTERVAL; } catch { due = true; }
+    if (!due) return;
+    writeFileSync(marker, String(Date.now()));  // claim the window before spawning
+    const cmd = [
+      `cd ${shq(SYNC_DIR)}`,
+      `git add -A costs`,
+      `git -c user.name=liteline -c user.email=liteline@localhost commit -q -m ${shq('costs: ' + DEVICE_ID)}`,
+      `git pull --rebase --autostash -q`,
+      `git push -q`,
+    ].join(' ; ');
+    spawn('sh', ['-c', cmd], { detached: true, stdio: 'ignore' }).unref();
+  } catch { /* sync is best-effort */ }
 }
 
 async function updateAndGetMonthlyTotal(sessionId, costUsd) {
@@ -145,12 +217,11 @@ async function updateAndGetMonthlyTotal(sessionId, costUsd) {
                     :                        existing.cost + costUsd;
     sessions[sessionId] = { cost: newCost, lastCostUsd: costUsd, date: today };
 
-    const monthly = Object.values(sessions)
-      .filter(e => e.date.startsWith(month))
-      .reduce((sum, e) => sum + e.cost, 0);
-
     writeCache({ sessions });
-    return monthly;
+
+    // Shared: total spans all devices + kick a background sync. Local: this file only.
+    if (SHARED) { maybeSync(); return monthlyAcrossDevices(month); }
+    return monthlyFromSessions(sessions, month);
   } catch {
     return null;
   }
