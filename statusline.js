@@ -100,6 +100,12 @@ async function readStdin() {
 // original single-file local behavior — a plain drop-in status line.
 const SYNC_DIR      = process.env.LITELINE_SYNC_DIR || null;
 const SHARED        = !!(SYNC_DIR && existsSync(join(SYNC_DIR, '.git')));
+// DEVICE_ID names this device's cost file (costs/<DEVICE_ID>.json). It MUST be
+// unique per machine/pod. If several machines share one value (e.g. a fleet all
+// exporting LITELINE_DEVICE_ID=devenv), they all read-modify-write the SAME file
+// while `maybeSync` rebases peers' versions in underneath live renders — so the
+// per-session cost a render observes stops being monotonic. Prefer leaving this
+// unset (falls back to hostname) or set a per-host value like devenv-$(hostname).
 const DEVICE_ID     = (process.env.LITELINE_DEVICE_ID || hostname() || 'device')
                         .replace(/[^A-Za-z0-9._-]/g, '-');
 const SYNC_INTERVAL = Number(process.env.LITELINE_SYNC_INTERVAL_MS ?? 120_000);
@@ -209,13 +215,33 @@ async function updateAndGetMonthlyTotal(sessionId, costUsd) {
       }
     }
 
-    // Delta-based accumulation with /clear detection (see earlier commit)
-    const existing  = sessions[sessionId];
-    const lastKnown = existing?.lastCostUsd ?? existing?.cost ?? 0;
-    const newCost   = !existing            ? costUsd
-                    : costUsd >= lastKnown ? existing.cost + (costUsd - lastKnown)
-                    :                        existing.cost + costUsd;
-    sessions[sessionId] = { cost: newCost, lastCostUsd: costUsd, date: today };
+    // Peak-based accumulation with /clear detection.
+    //
+    // A session's reported total_cost_usd is monotonic *within a segment* and
+    // resets to ~0 on /clear. The old delta logic baselined on the LAST observed
+    // value, so any decrease re-added the full cost — and because this file is
+    // shared (racy read-modify-write, and `git pull --rebase` swaps its contents
+    // under a render), the value oscillates and every up-swing added a spurious
+    // delta, ratcheting a $0.38 session to thousands. See the DEVICE_ID note.
+    //
+    // Fix: track the current segment's running max (segMax) and the sum of
+    // completed segments (committed). Total = committed + segMax. A minor
+    // decrease (noise / stale pull) is ignored; only a drop well below the peak
+    // is treated as a genuine /clear, which banks segMax and starts a new segment.
+    const RESET_RATIO = 0.5;
+    const existing = sessions[sessionId];
+    let committed  = existing?.committed ?? 0;
+    let segMax     = existing?.segMax ?? existing?.cost ?? 0;
+    if (!existing) {
+      committed = 0; segMax = costUsd;
+    } else if (costUsd >= segMax) {
+      segMax = costUsd;                       // still climbing in this segment
+    } else if (costUsd < segMax * RESET_RATIO) {
+      committed += segMax;                    // genuine /clear: bank the peak…
+      segMax = costUsd;                       // …and start a fresh segment
+    }                                         // else: minor decrease ⇒ ignore
+    const newCost = committed + segMax;
+    sessions[sessionId] = { cost: newCost, committed, segMax, lastCostUsd: costUsd, date: today };
 
     writeCache({ sessions });
 
