@@ -100,6 +100,12 @@ async function readStdin() {
 // original single-file local behavior — a plain drop-in status line.
 const SYNC_DIR      = process.env.LITELINE_SYNC_DIR || null;
 const SHARED        = !!(SYNC_DIR && existsSync(join(SYNC_DIR, '.git')));
+// DEVICE_ID names this device's cost file (costs/<DEVICE_ID>.json). It MUST be
+// unique per machine/pod. If several machines share one value (e.g. a fleet all
+// exporting LITELINE_DEVICE_ID=devenv), they all read-modify-write the SAME file
+// while `maybeSync` rebases peers' versions in underneath live renders — so the
+// per-session cost a render observes stops being monotonic. Prefer leaving this
+// unset (falls back to hostname) or set a per-host value like devenv-$(hostname).
 const DEVICE_ID     = (process.env.LITELINE_DEVICE_ID || hostname() || 'device')
                         .replace(/[^A-Za-z0-9._-]/g, '-');
 const SYNC_INTERVAL = Number(process.env.LITELINE_SYNC_INTERVAL_MS ?? 120_000);
@@ -209,13 +215,25 @@ async function updateAndGetMonthlyTotal(sessionId, costUsd) {
       }
     }
 
-    // Delta-based accumulation with /clear detection (see earlier commit)
-    const existing  = sessions[sessionId];
-    const lastKnown = existing?.lastCostUsd ?? existing?.cost ?? 0;
-    const newCost   = !existing            ? costUsd
-                    : costUsd >= lastKnown ? existing.cost + (costUsd - lastKnown)
-                    :                        existing.cost + costUsd;
-    sessions[sessionId] = { cost: newCost, lastCostUsd: costUsd, date: today };
+    // Stateless per-session cost: store the session's OWN reported cumulative
+    // cost directly, keyed by session id. No accumulation, no decrease/`/clear`
+    // heuristic, no reliance on prior stored state.
+    //
+    // Why not accumulate deltas: `costUsd` (Claude Code's total_cost_usd) is
+    // already the session's cumulative cost. Any scheme that adds deltas has to
+    // read the previous value back from the cache file — but that file is shared
+    // and concurrently mutated (multiple sessions on one device via a shared
+    // LITELINE_DEVICE_ID all read-modify-write it, and `git pull --rebase` swaps
+    // its contents under a live render). Feeding that racy state back into an
+    // accumulator makes it ratchet without bound (a $0.83 session reached
+    // $3,779). Storing costUsd directly is idempotent and self-healing: a stale
+    // or rebased value is simply overwritten by the live session's next render,
+    // and because nothing is ever added, the total can never run away.
+    //
+    // Trade-off: a `/clear` mid-session (cost resets to ~0, same session id)
+    // undercounts that session by its pre-clear amount — negligible for a
+    // status-line estimate, and vastly preferable to unbounded overcounting.
+    sessions[sessionId] = { cost: costUsd, date: today };
 
     writeCache({ sessions });
 
