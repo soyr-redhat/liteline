@@ -215,33 +215,25 @@ async function updateAndGetMonthlyTotal(sessionId, costUsd) {
       }
     }
 
-    // Peak-based accumulation with /clear detection.
+    // Stateless per-session cost: store the session's OWN reported cumulative
+    // cost directly, keyed by session id. No accumulation, no decrease/`/clear`
+    // heuristic, no reliance on prior stored state.
     //
-    // A session's reported total_cost_usd is monotonic *within a segment* and
-    // resets to ~0 on /clear. The old delta logic baselined on the LAST observed
-    // value, so any decrease re-added the full cost — and because this file is
-    // shared (racy read-modify-write, and `git pull --rebase` swaps its contents
-    // under a render), the value oscillates and every up-swing added a spurious
-    // delta, ratcheting a $0.38 session to thousands. See the DEVICE_ID note.
+    // Why not accumulate deltas: `costUsd` (Claude Code's total_cost_usd) is
+    // already the session's cumulative cost. Any scheme that adds deltas has to
+    // read the previous value back from the cache file — but that file is shared
+    // and concurrently mutated (multiple sessions on one device via a shared
+    // LITELINE_DEVICE_ID all read-modify-write it, and `git pull --rebase` swaps
+    // its contents under a live render). Feeding that racy state back into an
+    // accumulator makes it ratchet without bound (a $0.83 session reached
+    // $3,779). Storing costUsd directly is idempotent and self-healing: a stale
+    // or rebased value is simply overwritten by the live session's next render,
+    // and because nothing is ever added, the total can never run away.
     //
-    // Fix: track the current segment's running max (segMax) and the sum of
-    // completed segments (committed). Total = committed + segMax. A minor
-    // decrease (noise / stale pull) is ignored; only a drop well below the peak
-    // is treated as a genuine /clear, which banks segMax and starts a new segment.
-    const RESET_RATIO = 0.5;
-    const existing = sessions[sessionId];
-    let committed  = existing?.committed ?? 0;
-    let segMax     = existing?.segMax ?? existing?.cost ?? 0;
-    if (!existing) {
-      committed = 0; segMax = costUsd;
-    } else if (costUsd >= segMax) {
-      segMax = costUsd;                       // still climbing in this segment
-    } else if (costUsd < segMax * RESET_RATIO) {
-      committed += segMax;                    // genuine /clear: bank the peak…
-      segMax = costUsd;                       // …and start a fresh segment
-    }                                         // else: minor decrease ⇒ ignore
-    const newCost = committed + segMax;
-    sessions[sessionId] = { cost: newCost, committed, segMax, lastCostUsd: costUsd, date: today };
+    // Trade-off: a `/clear` mid-session (cost resets to ~0, same session id)
+    // undercounts that session by its pre-clear amount — negligible for a
+    // status-line estimate, and vastly preferable to unbounded overcounting.
+    sessions[sessionId] = { cost: costUsd, date: today };
 
     writeCache({ sessions });
 
